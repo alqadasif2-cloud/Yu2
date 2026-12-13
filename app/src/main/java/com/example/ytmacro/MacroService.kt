@@ -410,7 +410,7 @@ class MacroService : AccessibilityService() {
             g
         } else 0L
 
-        val finishShotFlow = {
+        val finishShotFlow: () -> Unit = {
             if (wasRecording && recording) {
                 val nextUrl = onShotCaptured?.invoke() ?: ""
                 strokes.add(Stroke(0f, 0f, 0f, 0f, 1L, shotGap, "shot_next", nextUrl))

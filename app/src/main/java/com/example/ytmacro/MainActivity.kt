@@ -409,7 +409,7 @@ class MainActivity : AppCompatActivity() {
 
         wv.webChromeClient = object : WebChromeClient() {
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                if (customView != null) {
+                if (view == null || customView != null) {
                     callback?.onCustomViewHidden()
                     return
                 }
@@ -574,7 +574,7 @@ class MainActivity : AppCompatActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 try {
-                    PixelCopy.request(window, bmp, { result ->
+                    PixelCopy.request(window, bmp, PixelCopy.OnPixelCopyFinishedListener { result ->
                         btn?.visibility = View.VISIBLE
                         if (result == PixelCopy.SUCCESS) {
                             handleCapturedBitmap(bmp)
