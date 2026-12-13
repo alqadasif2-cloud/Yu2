@@ -196,6 +196,8 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   }>({ active: false, dx: 0, dy: 0, ox: 0, oy: 0, moved: false });
   const [overlaysHiddenForShot, setOverlaysHiddenForShot] = useState(false);
   const [flashActive, setFlashActive] = useState(false);
+  const preloadedThumbRef = useRef<{ ytId: string; img: HTMLImageElement } | null>(null);
+  const suppressClickRef = useRef(false);
 
   useEffect(() => {
     const clampToViewport = () => {
@@ -210,8 +212,30 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   }, []);
 
   const currentVideo = VIDEOS[currentIndex];
+  const activeYtId = customYtId ?? currentVideo.ytId;
   const isLiked = !!likedIds[currentVideo.id];
   const isSaved = !!savedIds[currentVideo.id];
+
+  // Preload thumbnail with CORS so screenshot rendering & download stay synchronous
+  useEffect(() => {
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (!cancelled) {
+        preloadedThumbRef.current = { ytId: activeYtId, img };
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled && preloadedThumbRef.current?.ytId === activeYtId) {
+        preloadedThumbRef.current = null;
+      }
+    };
+    img.src = `https://i.ytimg.com/vi/${activeYtId}/hqdefault.jpg`;
+    return () => {
+      cancelled = true;
+    };
+  }, [activeYtId]);
 
   // Reset lastEnd when a new recording session starts
   useEffect(() => {
@@ -239,7 +263,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   useEffect(() => {
     if (shotTriggerSignal && shotTriggerSignal !== lastShotSignalRef.current) {
       lastShotSignalRef.current = shotTriggerSignal;
-      void triggerScreenshot();
+      triggerScreenshot(false);
     }
   }, [shotTriggerSignal]);
 
@@ -423,108 +447,106 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     }
     const wasMoved = shotDragRef.current.moved;
     shotDragRef.current.active = false;
-    if (!wasMoved) {
-      void triggerScreenshot();
-    }
+    suppressClickRef.current = wasMoved;
   };
 
-  const loadThumbnailImage = (ytId: string): Promise<HTMLImageElement | null> =>
-    new Promise((resolve) => {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      const timer = window.setTimeout(() => resolve(null), 1500);
-      img.onload = () => {
-        window.clearTimeout(timer);
-        resolve(img);
-      };
-      img.onerror = () => {
-        window.clearTimeout(timer);
-        resolve(null);
-      };
-      img.src = `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
-    });
+  const handleShotClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
+    triggerScreenshot(true);
+  };
 
-  const triggerScreenshot = async () => {
-    setOverlaysHiddenForShot(true);
+  const triggerScreenshot = (downloadFile = true) => {
     const ytId = customYtId ?? currentVideo.ytId;
-    const thumbImg = await loadThumbnailImage(ytId);
+    const thumbImg =
+      preloadedThumbRef.current?.ytId === ytId ? preloadedThumbRef.current.img : null;
 
-    window.setTimeout(() => {
-      const canvas = document.createElement('canvas');
-      canvas.width = 540;
-      canvas.height = 960;
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.fillStyle = '#0f0f0f';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const canvas = document.createElement('canvas');
+    canvas.width = 540;
+    canvas.height = 960;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#0f0f0f';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        // Header
-        ctx.fillStyle = '#18181b';
-        ctx.fillRect(0, 0, canvas.width, 84);
-        ctx.fillStyle = '#ef4444';
-        ctx.fillRect(430, 24, 72, 36);
-        ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 26px sans-serif';
-        ctx.textAlign = 'right';
-        ctx.fillText('YouTube', 416, 52);
+      // Header
+      ctx.fillStyle = '#18181b';
+      ctx.fillRect(0, 0, canvas.width, 84);
+      ctx.fillStyle = '#ef4444';
+      ctx.fillRect(430, 24, 72, 36);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 26px sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText('YouTube', 416, 52);
 
-        // Video Player area (real thumbnail if loaded, fallback gradient)
-        if (thumbImg) {
+      // Video Player area (real preloaded thumbnail if available, fallback gradient)
+      let drewThumb = false;
+      if (thumbImg) {
+        try {
           ctx.drawImage(thumbImg, 0, 84, 540, 310);
           ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
           ctx.fillRect(0, 84, 540, 310);
-        } else {
-          const grad = ctx.createLinearGradient(0, 84, 540, 390);
-          grad.addColorStop(0, '#991b1b');
-          grad.addColorStop(1, '#18181b');
-          ctx.fillStyle = grad;
-          ctx.fillRect(0, 84, 540, 310);
+          drewThumb = true;
+        } catch {
+          drewThumb = false;
         }
-
-        const displayTitle = customYtId ? `YouTube Video (${customYtId})` : currentVideo.title;
-        ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 22px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(displayTitle.slice(0, 42), 270, 235);
-        ctx.font = '17px sans-serif';
-        ctx.fillStyle = '#e5e7eb';
-        ctx.fillText(customYtId ? 'YouTube In-App' : currentVideo.channel, 270, 272);
-
-        // Progress bar
-        ctx.fillStyle = '#3f3f46';
-        ctx.fillRect(0, 390, 540, 6);
-        ctx.fillStyle = '#ef4444';
-        ctx.fillRect(0, 390, (540 * progressPct) / 100, 6);
-
-        // Info panel
-        ctx.fillStyle = '#ffffff';
-        ctx.textAlign = 'right';
-        ctx.font = 'bold 21px sans-serif';
-        ctx.fillText(displayTitle.slice(0, 44), 512, 445);
-        ctx.fillStyle = '#a1a1aa';
-        ctx.font = '17px sans-serif';
-        ctx.fillText(currentVideo.views, 512, 480);
-        ctx.fillText(
-          `${isLiked ? 'معجب ✓' : 'إعجاب'} • ${subscribed ? 'مشترك ✓' : 'اشتراك'} • ${commentsCount} تعليق`,
-          512,
-          520
-        );
-
-        // Action log
-        ctx.fillStyle = '#27272a';
-        ctx.fillRect(28, 556, 484, 46);
-        ctx.fillStyle = '#34d399';
-        ctx.font = '16px sans-serif';
-        ctx.fillText(actionLog, 494, 585);
-
-        // Snapshot timestamp
-        ctx.fillStyle = '#71717a';
-        ctx.font = '15px sans-serif';
-        ctx.textAlign = 'left';
-        ctx.fillText(`YT Macro • ${new Date().toLocaleTimeString('ar-EG')}`, 24, 932);
+      }
+      if (!drewThumb) {
+        const grad = ctx.createLinearGradient(0, 84, 540, 390);
+        grad.addColorStop(0, '#991b1b');
+        grad.addColorStop(1, '#18181b');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 84, 540, 310);
       }
 
-      const dataUrl = canvas.toDataURL('image/png');
+      const displayTitle = customYtId ? `YouTube Video (${customYtId})` : currentVideo.title;
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 22px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(displayTitle.slice(0, 42), 270, 235);
+      ctx.font = '17px sans-serif';
+      ctx.fillStyle = '#e5e7eb';
+      ctx.fillText(customYtId ? 'YouTube In-App' : currentVideo.channel, 270, 272);
+
+      // Progress bar
+      ctx.fillStyle = '#3f3f46';
+      ctx.fillRect(0, 390, 540, 6);
+      ctx.fillStyle = '#ef4444';
+      ctx.fillRect(0, 390, (540 * progressPct) / 100, 6);
+
+      // Info panel
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'right';
+      ctx.font = 'bold 21px sans-serif';
+      ctx.fillText(displayTitle.slice(0, 44), 512, 445);
+      ctx.fillStyle = '#a1a1aa';
+      ctx.font = '17px sans-serif';
+      ctx.fillText(currentVideo.views, 512, 480);
+      ctx.fillText(
+        `${isLiked ? 'معجب ✓' : 'إعجاب'} • ${subscribed ? 'مشترك ✓' : 'اشتراك'} • ${commentsCount} تعليق`,
+        512,
+        520
+      );
+
+      // Action log
+      ctx.fillStyle = '#27272a';
+      ctx.fillRect(28, 556, 484, 46);
+      ctx.fillStyle = '#34d399';
+      ctx.font = '16px sans-serif';
+      ctx.fillText(actionLog, 494, 585);
+
+      // Snapshot timestamp
+      ctx.fillStyle = '#71717a';
+      ctx.font = '15px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(`YT Macro • ${new Date().toLocaleTimeString('ar-EG')}`, 24, 932);
+    }
+
+    const dataUrl = canvas.toDataURL('image/png');
+    if (downloadFile) {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       const link = document.createElement('a');
       link.href = dataUrl;
@@ -532,16 +554,15 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
+    }
 
-      setFlashActive(true);
-      onTakeScreenshot(dataUrl);
-      onToast('تم التقاط وحفظ الصورة 📷 ✅');
-      window.setTimeout(() => setFlashActive(false), 180);
-      window.setTimeout(() => setOverlaysHiddenForShot(false), 700);
-    }, 150);
+    setOverlaysHiddenForShot(true);
+    setFlashActive(true);
+    onTakeScreenshot(dataUrl);
+    onToast('تم التقاط وحفظ الصورة 📷 ✅');
+    window.setTimeout(() => setFlashActive(false), 180);
+    window.setTimeout(() => setOverlaysHiddenForShot(false), 450);
   };
-
-  const activeYtId = customYtId ?? currentVideo.ytId;
 
   const handleLoadUrl = (e: React.FormEvent) => {
     e.preventDefault();
@@ -994,6 +1015,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
           onPointerMove={handleShotPointerMove}
           onPointerUp={handleShotPointerUp}
           onPointerCancel={handleShotPointerUp}
+          onClick={handleShotClick}
           style={{ left: `${shotPos.x}px`, top: `${shotPos.y}px` }}
           className="fixed z-50 w-14 h-14 rounded-full bg-[#1565C0]/95 hover:bg-[#1565C0] border-2 border-white/90 text-white flex items-center justify-center shadow-2xl cursor-grab active:cursor-grabbing touch-none select-none"
           title="اسحب لتحريك الزر في أي مكان أو اضغط لالتقاط وحفظ الصورة"

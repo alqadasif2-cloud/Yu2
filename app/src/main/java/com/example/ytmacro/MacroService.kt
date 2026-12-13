@@ -67,7 +67,7 @@ class MacroService : AccessibilityService() {
 
     var onShotCaptured: (() -> String?)? = null
     var onOpenUrl: ((String) -> Unit)? = null
-    var onFallbackInAppShot: ((() -> Unit) -> Unit)? = null
+    var onFallbackInAppShot: (((Boolean) -> Unit) -> Unit)? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -418,21 +418,20 @@ class MacroService : AccessibilityService() {
             onComplete?.invoke()
         }
 
-        if (Build.VERSION.SDK_INT < 28) {
+        val tryFallbackShot: () -> Unit = {
             val fallback = onFallbackInAppShot
             if (fallback != null) {
-                shotBtn?.visibility = View.INVISIBLE
-                stopBtn?.visibility = View.INVISIBLE
-                capture?.visibility = View.INVISIBLE
-                fallback.invoke {
-                    restoreShotOverlays()
-                    finishShotFlow()
+                fallback.invoke { savedOk ->
+                    if (savedOk) {
+                        restoreShotOverlays()
+                        finishShotFlow()
+                    } else {
+                        fallbackGlobalShot(finishShotFlow)
+                    }
                 }
             } else {
-                toast("لقطة الشاشة العائمة للنظام تتطلب أندرويد 9 أو أحدث")
-                finishShotFlow()
+                fallbackGlobalShot(finishShotFlow)
             }
-            return
         }
 
         shotBtn?.visibility = View.INVISIBLE
@@ -449,49 +448,53 @@ class MacroService : AccessibilityService() {
                             override fun onSuccess(screenshot: ScreenshotResult) {
                                 val hwBuffer = screenshot.hardwareBuffer
                                 val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
-                                val copyBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                                val copyBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, true)
                                 hwBitmap?.recycle()
                                 hwBuffer.close()
-                                restoreShotOverlays()
 
                                 if (copyBitmap != null) {
+                                    restoreShotOverlays()
                                     ioExecutor.execute {
                                         val saved = ScreenshotSaver.save(this@MacroService, copyBitmap)
                                         copyBitmap.recycle()
                                         handler.post {
                                             if (saved != null) {
-                                                toast("تم التقاط وحفظ الصورة: $saved ✅")
+                                                toast("تم التقاط وحفظ الصورة في المعرض: $saved ✅")
+                                                finishShotFlow()
                                             } else {
-                                                toast("تعذّر حفظ الصورة في المعرض")
+                                                tryFallbackShot()
                                             }
-                                            finishShotFlow()
                                         }
                                     }
                                 } else {
-                                    fallbackGlobalShot(finishShotFlow)
+                                    tryFallbackShot()
                                 }
                             }
 
                             override fun onFailure(errorCode: Int) {
-                                fallbackGlobalShot(finishShotFlow)
+                                tryFallbackShot()
                             }
                         }
                     )
-                } catch (_: SecurityException) {
-                    fallbackGlobalShot(finishShotFlow)
+                } catch (_: Exception) {
+                    tryFallbackShot()
                 }
             } else {
-                fallbackGlobalShot(finishShotFlow)
+                tryFallbackShot()
             }
         }, 250)
     }
 
     private fun fallbackGlobalShot(onAfter: (() -> Unit)? = null) {
-        val ok = performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
-        if (ok) {
-            toast("تم التقاط وحفظ لقطة الشاشة ✅")
+        if (Build.VERSION.SDK_INT >= 28) {
+            val ok = performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+            if (ok) {
+                toast("تم التقاط لقطة الشاشة وحفظها ✅")
+            } else {
+                toast("تعذّر التقاط الشاشة — تأكد من تفعيل صلاحية إمكانية الوصول")
+            }
         } else {
-            toast("تعذّر التقاط الشاشة — تأكد من تفعيل صلاحية إمكانية الوصول")
+            toast("لتصوير الشاشة خارج التطبيق يلزم أندرويد 9 أو أحدث")
         }
         handler.postDelayed({
             restoreShotOverlays()

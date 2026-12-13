@@ -16,42 +16,98 @@ import java.util.Locale
 object ScreenshotSaver {
 
     fun save(context: Context, bitmap: Bitmap): String? {
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val fileName = "YTMacro_$stamp.png"
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             saveWithMediaStore(context, bitmap, fileName)
+                ?: saveWithMediaStoreFallback(context, bitmap, fileName)
         } else {
             saveLegacy(context, bitmap, fileName)
         }
     }
 
-    private fun saveWithMediaStore(context: Context, bitmap: Bitmap, fileName: String): String? {
-        val resolver = context.contentResolver
-        val values = ContentValues().apply {
+    private fun buildMediaValues(
+        fileName: String,
+        bitmap: Bitmap,
+        relativePath: String
+    ): ContentValues {
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000L
+        return ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(MediaStore.Images.Media.WIDTH, bitmap.width)
+            put(MediaStore.Images.Media.HEIGHT, bitmap.height)
+            put(MediaStore.Images.Media.DATE_ADDED, nowSec)
+            put(MediaStore.Images.Media.DATE_MODIFIED, nowSec)
+            put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/YT Macro")
+                put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
         }
+    }
 
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+    private fun saveWithMediaStore(context: Context, bitmap: Bitmap, fileName: String): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val resolver = context.contentResolver
+        val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val relativePath = "${Environment.DIRECTORY_PICTURES}/${Environment.DIRECTORY_SCREENSHOTS}"
+        val values = buildMediaValues(fileName, bitmap, relativePath)
+
+        val uri = try {
+            resolver.insert(collection, values)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
         return try {
             resolver.openOutputStream(uri)?.use { out ->
                 if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
                     throw IllegalStateException("PNG compression failed")
                 }
+                out.flush()
             } ?: throw IllegalStateException("Failed to open output stream")
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-            }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            resolver.notifyChange(uri, null)
             fileName
-        } catch (e: Exception) {
+        } catch (_: Exception) {
+            try {
+                resolver.delete(uri, null, null)
+            } catch (_: Exception) {
+            }
+            null
+        }
+    }
+
+    private fun saveWithMediaStoreFallback(context: Context, bitmap: Bitmap, fileName: String): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val resolver = context.contentResolver
+        val values = buildMediaValues(fileName, bitmap, Environment.DIRECTORY_PICTURES)
+        val uri = try {
+            resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        return try {
+            resolver.openOutputStream(uri)?.use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    throw IllegalStateException("PNG compression failed")
+                }
+                out.flush()
+            } ?: throw IllegalStateException("Failed to open output stream")
+
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            resolver.notifyChange(uri, null)
+            fileName
+        } catch (_: Exception) {
             try {
                 resolver.delete(uri, null, null)
             } catch (_: Exception) {
@@ -64,32 +120,29 @@ object ScreenshotSaver {
     private fun saveLegacy(context: Context, bitmap: Bitmap, fileName: String): String? {
         return try {
             val publicPictures = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-            val dir = File(publicPictures, "YT Macro")
-            if (!dir.exists() && !dir.mkdirs()) {
-                val appDir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: context.filesDir
-                val fallbackFile = File(appDir, fileName)
-                FileOutputStream(fallbackFile).use { out ->
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-                }
-                return fallbackFile.name
+            val dir = File(publicPictures, "Screenshots")
+            if (!dir.exists()) {
+                dir.mkdirs()
             }
-            val file = File(dir, fileName)
+            val targetDir = if (dir.exists() && dir.canWrite()) dir else publicPictures
+            if (!targetDir.exists()) targetDir.mkdirs()
+
+            val file = File(targetDir, fileName)
             FileOutputStream(file).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-            }
-            MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf("image/png"), null)
-            file.name
-        } catch (e: Exception) {
-            try {
-                val appDir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: context.filesDir
-                val fallbackFile = File(appDir, fileName)
-                FileOutputStream(fallbackFile).use { out ->
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    throw IllegalStateException("PNG compression failed")
                 }
-                fallbackFile.name
-            } catch (_: Exception) {
-                null
+                out.flush()
             }
+            MediaScannerConnection.scanFile(
+                context,
+                arrayOf(file.absolutePath),
+                arrayOf("image/png"),
+                null
+            )
+            file.name
+        } catch (_: Exception) {
+            null
         }
     }
 }

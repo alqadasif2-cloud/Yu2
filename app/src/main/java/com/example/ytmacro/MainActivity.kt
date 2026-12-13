@@ -67,18 +67,42 @@ class MainActivity : AppCompatActivity() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingLegacySave: Bitmap? = null
+    private var pendingLegacyCallback: ((Boolean) -> Unit)? = null
+    private var isActivityResumed = false
 
     private val storagePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         val bmp = pendingLegacySave
+        val cb = pendingLegacyCallback
         pendingLegacySave = null
+        pendingLegacyCallback = null
         if (bmp != null) {
             if (granted) {
-                saveBitmapToGallery(bmp)
+                if (cb != null) {
+                    ioExecutor.execute {
+                        val savedName = ScreenshotSaver.save(this, bmp)
+                        bmp.recycle()
+                        mainHandler.post {
+                            if (savedName != null) {
+                                Toast.makeText(
+                                    this,
+                                    "تم التقاط وحفظ الصورة في المعرض: $savedName ✅",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                cb(true)
+                            } else {
+                                cb(false)
+                            }
+                        }
+                    }
+                } else {
+                    saveBitmapToGallery(bmp)
+                }
             } else {
                 bmp.recycle()
                 Toast.makeText(this, "يلزم منح إذن التخزين لحفظ الصورة", Toast.LENGTH_LONG).show()
+                cb?.invoke(false)
             }
         }
     }
@@ -545,8 +569,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleFloatingShot() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
         val service = MacroService.instance
         if (service != null) {
+            wireServiceCallbacks(service)
             inAppShotBtn?.visibility = View.GONE
             service.toggleShot()
             return
@@ -562,51 +592,68 @@ class MainActivity : AppCompatActivity() {
 
     private fun captureInAppScreenshot() {
         val btn = inAppShotBtn
-        val w = rootFrame.width
-        val h = rootFrame.height
-        if (w <= 0 || h <= 0) {
+        if (rootFrame.width <= 0 || rootFrame.height <= 0) {
             Toast.makeText(this, "تعذّر التقاط الشاشة الآن", Toast.LENGTH_SHORT).show()
             return
         }
 
         btn?.visibility = View.INVISIBLE
         mainHandler.postDelayed({
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                try {
-                    PixelCopy.request(window, bmp, PixelCopy.OnPixelCopyFinishedListener { result ->
-                        btn?.visibility = View.VISIBLE
-                        if (result == PixelCopy.SUCCESS) {
-                            handleCapturedBitmap(bmp)
-                        } else {
-                            bmp.recycle()
-                            captureFallbackCanvas(btn)
-                        }
-                    }, mainHandler)
-                } catch (_: Exception) {
-                    bmp.recycle()
-                    btn?.visibility = View.VISIBLE
-                    captureFallbackCanvas(btn)
+            captureWindowBitmap { bmp ->
+                btn?.visibility = View.VISIBLE
+                if (bmp != null) {
+                    handleCapturedBitmap(bmp)
+                } else {
+                    Toast.makeText(this, "تعذّر التقاط الشاشة الآن", Toast.LENGTH_SHORT).show()
                 }
-            } else {
-                captureFallbackCanvas(btn)
             }
         }, 120)
     }
 
-    private fun captureFallbackCanvas(btn: View?) {
-        val bmp = Bitmap.createBitmap(rootFrame.width, rootFrame.height, Bitmap.Config.ARGB_8888)
+    private fun captureWindowBitmap(onResult: (Bitmap?) -> Unit) {
+        val w = rootFrame.width
+        val h = rootFrame.height
+        if (w <= 0 || h <= 0) {
+            onResult(null)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            try {
+                PixelCopy.request(window, bmp, PixelCopy.OnPixelCopyFinishedListener { result ->
+                    if (result == PixelCopy.SUCCESS) {
+                        onResult(bmp)
+                    } else {
+                        bmp.recycle()
+                        onResult(captureCanvasBitmap())
+                    }
+                }, mainHandler)
+            } catch (_: Exception) {
+                bmp.recycle()
+                onResult(captureCanvasBitmap())
+            }
+        } else {
+            onResult(captureCanvasBitmap())
+        }
+    }
+
+    private fun captureCanvasBitmap(): Bitmap? {
+        val w = rootFrame.width
+        val h = rootFrame.height
+        if (w <= 0 || h <= 0) return null
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         rootFrame.draw(canvas)
-        btn?.visibility = View.VISIBLE
-        handleCapturedBitmap(bmp)
+        return bmp
     }
 
     private fun handleCapturedBitmap(bmp: Bitmap) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
         ) {
+            pendingLegacySave?.recycle()
             pendingLegacySave = bmp
+            pendingLegacyCallback = null
             storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             return
         }
@@ -708,19 +755,41 @@ class MainActivity : AppCompatActivity() {
         }
         s.onFallbackInAppShot = { onDone ->
             mainHandler.post {
-                val w = rootFrame.width
-                val h = rootFrame.height
-                if (w > 0 && h > 0) {
-                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(bmp)
-                    rootFrame.draw(canvas)
-                    ioExecutor.execute {
-                        ScreenshotSaver.save(this, bmp)
-                        bmp.recycle()
-                        mainHandler.post { onDone() }
-                    }
+                if (!isActivityResumed || isFinishing || isDestroyed) {
+                    onDone(false)
                 } else {
-                    onDone()
+                    captureWindowBitmap { bmp ->
+                        if (bmp == null) {
+                            onDone(false)
+                        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                            ContextCompat.checkSelfPermission(
+                                this,
+                                Manifest.permission.WRITE_EXTERNAL_STORAGE
+                            ) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            pendingLegacySave?.recycle()
+                            pendingLegacySave = bmp
+                            pendingLegacyCallback = onDone
+                            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        } else {
+                            ioExecutor.execute {
+                                val savedName = ScreenshotSaver.save(this, bmp)
+                                bmp.recycle()
+                                mainHandler.post {
+                                    if (savedName != null) {
+                                        Toast.makeText(
+                                            this,
+                                            "تم التقاط وحفظ الصورة في المعرض: $savedName ✅",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                        onDone(true)
+                                    } else {
+                                        onDone(false)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -728,14 +797,18 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         youtubeWebView.onResume()
-        if (MacroService.instance != null) {
+        val s = MacroService.instance
+        if (s != null) {
+            wireServiceCallbacks(s)
             inAppShotBtn?.visibility = View.GONE
         }
         refresh()
     }
 
     override fun onPause() {
+        isActivityResumed = false
         youtubeWebView.onPause()
         super.onPause()
     }
@@ -743,6 +816,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         pendingLegacySave?.recycle()
         pendingLegacySave = null
+        pendingLegacyCallback = null
         youtubeWebView.destroy()
         super.onDestroy()
     }
