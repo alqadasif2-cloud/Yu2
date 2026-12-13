@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">YT Macro</string>
+    <string name="service_desc">يستخدم هذه الخدمة لتسجيل نقراتك وإعادة تشغيلها داخل يوتيوب فقط عند طلبك.</string>
+</resources>
