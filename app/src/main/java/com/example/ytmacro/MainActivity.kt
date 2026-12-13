@@ -3,7 +3,9 @@ package com.example.ytmacro
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -12,14 +14,18 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
+import android.util.DisplayMetrics
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -39,6 +45,9 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -61,6 +70,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var adBlockBtn: Button
     private lateinit var adBlockBarBtn: Button
+    private lateinit var landscapeBarBtn: Button
+    private lateinit var stopAutoBarBtn: Button
     private lateinit var queueBadge: TextView
     private var inAppShotBtn: TextView? = null
 
@@ -68,6 +79,7 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingLegacySave: Bitmap? = null
     private var pendingLegacyCallback: ((Boolean) -> Unit)? = null
+    private var pendingAutoStartAfterPermission = false
     private var isActivityResumed = false
 
     private val storagePermissionLauncher = registerForActivityResult(
@@ -75,8 +87,10 @@ class MainActivity : AppCompatActivity() {
     ) { granted ->
         val bmp = pendingLegacySave
         val cb = pendingLegacyCallback
+        val startAutoPending = pendingAutoStartAfterPermission
         pendingLegacySave = null
         pendingLegacyCallback = null
+        pendingAutoStartAfterPermission = false
         if (bmp != null) {
             if (granted) {
                 if (cb != null) {
@@ -104,13 +118,25 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "يلزم منح إذن التخزين لحفظ الصورة", Toast.LENGTH_LONG).show()
                 cb?.invoke(false)
             }
+        } else if (startAutoPending) {
+            if (granted) {
+                startAutoMode()
+            } else {
+                Toast.makeText(this, "يلزم منح إذن التخزين لحفظ لقطات الوضع التلقائي", Toast.LENGTH_LONG).show()
+            }
         }
     }
 
     private var youtubeLoaded = false
     private var adBlockEnabled = true
+    private var isManualLandscape = false
     private var linkQueue: List<String> = emptyList()
     private var linkQueueIndex = 0
+    private var autoModeRunning = false
+    private var autoQueue: List<String> = emptyList()
+    private var autoIndex = 0
+    private var autoRunId = 0
+    private var autoWatchdog: Runnable? = null
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -204,6 +230,13 @@ class MainActivity : AppCompatActivity() {
         )
         root.addView(linksInput)
 
+        val autoModeBtn = button("🤖 تشغيل الوضع التلقائي (أعلى دقة + لقطة لكل رابط)") {
+            startAutoMode()
+        }
+        autoModeBtn.setBackgroundColor(Color.parseColor("#0F766E"))
+        autoModeBtn.setTextColor(Color.WHITE)
+        root.addView(autoModeBtn)
+
         root.addView(label("اسم التسجيل الجديد:"))
         nameInput = EditText(this)
         nameInput.inputType = InputType.TYPE_CLASS_TEXT
@@ -272,16 +305,23 @@ class MainActivity : AppCompatActivity() {
         queueBadge.visibility = View.GONE
 
         adBlockBarBtn = navButton("") { toggleAdBlock() }
+        landscapeBarBtn = navButton("⛶ عريض") { toggleManualLandscape() }
+        stopAutoBarBtn = navButton("⏹ إيقاف التلقائي") { stopAutoMode(completed = false) }
+        stopAutoBarBtn.setBackgroundColor(Color.parseColor("#B91C1C"))
+        stopAutoBarBtn.visibility = View.GONE
         topBar.addView(navButton("⚙ لوحة التحكم") { showControls() })
         topBar.addView(navButton("◀ رجوع") {
             if (youtubeWebView.canGoBack()) youtubeWebView.goBack() else showControls()
         })
         topBar.addView(navButton("⌂ الرئيسية") { youtubeWebView.loadUrl(YOUTUBE_HOME_URL) })
         topBar.addView(navButton("↻ تحديث") { youtubeWebView.reload() })
+        topBar.addView(stopAutoBarBtn)
+        topBar.addView(landscapeBarBtn)
         topBar.addView(adBlockBarBtn)
         topBar.addView(queueBadge)
         topBar.addView(barTitle)
         updateAdBlockLabels()
+        updateLandscapeButtonLabel()
 
         youtubeContainer.addView(
             topBar,
@@ -362,6 +402,8 @@ class MainActivity : AppCompatActivity() {
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(wv, true)
 
+        wv.addJavascriptInterface(AutoBridge(), "AndroidAutoBridge")
+
         wv.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
                 view: WebView?,
@@ -379,15 +421,33 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (adBlockEnabled && (url?.contains("youtube.com") == true || url?.contains("youtu.be") == true)) {
+                val isYt = url?.contains("youtube.com") == true || url?.contains("youtu.be") == true
+                if (adBlockEnabled && isYt) {
                     view?.evaluateJavascript(YoutubeAdBlocker.INJECTION_SCRIPT, null)
+                }
+                if (autoModeRunning && isYt) {
+                    val runId = autoRunId
+                    view?.postDelayed({
+                        if (autoModeRunning && autoRunId == runId) {
+                            view.evaluateJavascript(YoutubeAutoQuality.buildScript(runId), null)
+                        }
+                    }, 700L)
                 }
             }
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
-                if (adBlockEnabled && (url?.contains("youtube.com") == true || url?.contains("youtu.be") == true)) {
+                val isYt = url?.contains("youtube.com") == true || url?.contains("youtu.be") == true
+                if (adBlockEnabled && isYt) {
                     view?.evaluateJavascript(YoutubeAdBlocker.INJECTION_SCRIPT, null)
+                }
+                if (autoModeRunning && isYt) {
+                    val runId = autoRunId
+                    view?.postDelayed({
+                        if (autoModeRunning && autoRunId == runId) {
+                            view.evaluateJavascript(YoutubeAutoQuality.buildScript(runId), null)
+                        }
+                    }, 700L)
                 }
             }
 
@@ -447,11 +507,45 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
                 fullscreenContainer.visibility = View.VISIBLE
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                setFullscreenImmersive(true)
             }
 
             override fun onHideCustomView() {
                 exitFullscreen()
             }
+        }
+    }
+
+    private fun setFullscreenImmersive(enabled: Boolean) {
+        val controller = WindowCompat.getInsetsController(window, rootFrame)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (enabled) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    private fun toggleManualLandscape() {
+        isManualLandscape = !isManualLandscape
+        updateLandscapeButtonLabel()
+        if (isManualLandscape) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            setFullscreenImmersive(true)
+        } else {
+            setFullscreenImmersive(false)
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    private fun updateLandscapeButtonLabel() {
+        if (::landscapeBarBtn.isInitialized) {
+            landscapeBarBtn.text = if (isManualLandscape) "⛶ عمودي" else "⛶ عريض"
+            landscapeBarBtn.setBackgroundColor(
+                Color.parseColor(if (isManualLandscape) "#1D4ED8" else "#27272A")
+            )
         }
     }
 
@@ -494,9 +588,22 @@ class MainActivity : AppCompatActivity() {
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
         fullscreenContainer.visibility = View.GONE
+        if (!isManualLandscape) {
+            setFullscreenImmersive(false)
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
     }
 
     private fun showControls() {
+        if (autoModeRunning) {
+            stopAutoMode(completed = false)
+        }
+        if (isManualLandscape) {
+            isManualLandscape = false
+            updateLandscapeButtonLabel()
+            setFullscreenImmersive(false)
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
         youtubeContainer.visibility = View.GONE
         controlsScroll.visibility = View.VISIBLE
         refresh()
@@ -753,6 +860,14 @@ class MainActivity : AppCompatActivity() {
             }
             nextUrl
         }
+        s.onPassThroughInApp = { stroke ->
+            if (!isActivityResumed || isFinishing || isDestroyed) {
+                false
+            } else {
+                dispatchTouchToActivityWindow(stroke)
+                true
+            }
+        }
         s.onFallbackInAppShot = { onDone ->
             mainHandler.post {
                 if (!isActivityResumed || isFinishing || isDestroyed) {
@@ -795,6 +910,81 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun dispatchTouchToActivityWindow(stroke: Stroke) {
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        val w = dm.widthPixels.toFloat()
+        val h = dm.heightPixels.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val decor = window.decorView
+        val loc = IntArray(2)
+        decor.getLocationOnScreen(loc)
+
+        val x1 = (stroke.x1 * w).coerceIn(1f, w - 1f) - loc[0]
+        val y1 = (stroke.y1 * h).coerceIn(1f, h - 1f) - loc[1]
+        val x2 = (stroke.x2 * w).coerceIn(1f, w - 1f) - loc[0]
+        val y2 = (stroke.y2 * h).coerceIn(1f, h - 1f) - loc[1]
+
+        val swipe = abs(x2 - x1) > 18f || abs(y2 - y1) > 18f
+        val now = SystemClock.uptimeMillis()
+
+        if (!swipe) {
+            val downTime = now - 30L
+            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x1, y1, 0).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
+            val up = MotionEvent.obtain(downTime, now, MotionEvent.ACTION_UP, x1, y1, 0).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
+            decor.dispatchTouchEvent(down)
+            decor.dispatchTouchEvent(up)
+            down.recycle()
+            up.recycle()
+        } else {
+            val totalDur = stroke.dur.coerceIn(80L, 450L)
+            val downTime = now - totalDur
+            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x1, y1, 0).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
+            decor.dispatchTouchEvent(down)
+            down.recycle()
+
+            val steps = 6
+            for (i in 1..steps) {
+                val t = i.toFloat() / steps
+                val mx = x1 + (x2 - x1) * t
+                val my = y1 + (y2 - y1) * t
+                val mt = downTime + (totalDur * i) / (steps + 1)
+                val move = MotionEvent.obtain(downTime, mt, MotionEvent.ACTION_MOVE, mx, my, 0).apply {
+                    source = InputDevice.SOURCE_TOUCHSCREEN
+                }
+                decor.dispatchTouchEvent(move)
+                move.recycle()
+            }
+
+            val up = MotionEvent.obtain(downTime, now, MotionEvent.ACTION_UP, x2, y2, 0).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
+            decor.dispatchTouchEvent(up)
+            up.recycle()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val btn = inAppShotBtn ?: return
+        rootFrame.post {
+            val params = btn.layoutParams as? FrameLayout.LayoutParams ?: return@post
+            val maxX = (rootFrame.width - btn.width).coerceAtLeast(0)
+            val maxY = (rootFrame.height - btn.height).coerceAtLeast(0)
+            params.leftMargin = params.leftMargin.coerceIn(0, maxX)
+            params.topMargin = params.topMargin.coerceIn(0, maxY)
+            btn.layoutParams = params
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
@@ -814,11 +1004,180 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (autoModeRunning) {
+            stopAutoMode(completed = false)
+        }
+        autoWatchdog?.let { mainHandler.removeCallbacks(it) }
+        autoWatchdog = null
         pendingLegacySave?.recycle()
         pendingLegacySave = null
         pendingLegacyCallback = null
         youtubeWebView.destroy()
         super.onDestroy()
+    }
+
+    // ---------------- الوضع التلقائي (أعلى دقة + تأكيد + لقطة + التالي) ----------------
+
+    private inner class AutoBridge {
+        @JavascriptInterface
+        fun onAutoProgress(runId: Int, stage: String, label: String) {
+            mainHandler.post {
+                if (!autoModeRunning || runId != autoRunId) return@post
+                queueBadge.text = "تلقائي ${autoIndex + 1}/${autoQueue.size} • $label"
+                queueBadge.visibility = View.VISIBLE
+            }
+        }
+
+        @JavascriptInterface
+        fun onQualityVerified(runId: Int, ok: Boolean, label: String, width: Int, height: Int) {
+            mainHandler.post {
+                if (!autoModeRunning || runId != autoRunId) return@post
+                autoWatchdog?.let { mainHandler.removeCallbacks(it) }
+                autoWatchdog = null
+                val statusText = if (ok) "تم التأكد $label ✅" else label
+                queueBadge.text = "تلقائي ${autoIndex + 1}/${autoQueue.size} • $statusText"
+                queueBadge.visibility = View.VISIBLE
+                captureAutoModeAndAdvance(ok, label)
+            }
+        }
+    }
+
+    private fun startAutoMode() {
+        if (autoModeRunning) {
+            Toast.makeText(this, "الوضع التلقائي يعمل بالفعل", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingAutoStartAfterPermission = true
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
+        val links = parseAndSaveLinks()
+        if (links.isEmpty()) {
+            Toast.makeText(this, "أضف رابط فيديو يوتيوب واحدًا على الأقل أولاً", Toast.LENGTH_LONG).show()
+            return
+        }
+        autoQueue = links
+        autoIndex = 0
+        autoModeRunning = true
+        linkQueue = links
+        linkQueueIndex = 0
+        stopAutoBarBtn.visibility = View.VISIBLE
+        Toast.makeText(
+            this,
+            "بدأ الوضع التلقائي لـ ${links.size} رابط — رفع الدقة لأعلى جودة ثم التصوير 🤖",
+            Toast.LENGTH_LONG
+        ).show()
+        runAutoStep()
+    }
+
+    private fun runAutoStep() {
+        if (!autoModeRunning) return
+        if (autoIndex >= autoQueue.size) {
+            stopAutoMode(completed = true)
+            return
+        }
+        autoRunId++
+        val currentRunId = autoRunId
+        val url = autoQueue[autoIndex]
+        linkQueueIndex = autoIndex
+
+        queueBadge.text = "تلقائي ${autoIndex + 1}/${autoQueue.size} • جاري فتح الرابط..."
+        queueBadge.visibility = View.VISIBLE
+
+        autoWatchdog?.let { mainHandler.removeCallbacks(it) }
+        val watchdog = Runnable {
+            if (autoModeRunning && autoRunId == currentRunId) {
+                captureAutoModeAndAdvance(false, "أفضل دقة متاحة")
+            }
+        }
+        autoWatchdog = watchdog
+        mainHandler.postDelayed(watchdog, 32000L)
+
+        openYoutube(url)
+    }
+
+    private fun captureAutoModeAndAdvance(verifiedOk: Boolean, qualityLabel: String) {
+        if (!autoModeRunning) return
+        autoRunId++
+
+        val wasInAppVisible = inAppShotBtn?.visibility == View.VISIBLE
+        if (wasInAppVisible) inAppShotBtn?.visibility = View.INVISIBLE
+        MacroService.instance?.setShotOverlayVisible(false)
+
+        mainHandler.postDelayed({
+            captureWindowBitmap { bmp ->
+                if (wasInAppVisible) inAppShotBtn?.visibility = View.VISIBLE
+                MacroService.instance?.setShotOverlayVisible(true)
+
+                if (bmp != null) {
+                    ioExecutor.execute {
+                        val savedName = ScreenshotSaver.save(this, bmp)
+                        bmp.recycle()
+                        mainHandler.post {
+                            if (!autoModeRunning) return@post
+                            val msg = if (savedName != null) {
+                                if (verifiedOk) {
+                                    "تم تأكيد الدقة ($qualityLabel) وحفظ لقطة ${autoIndex + 1}/${autoQueue.size} ✅"
+                                } else {
+                                    "تم حفظ لقطة ${autoIndex + 1}/${autoQueue.size} ($qualityLabel)"
+                                }
+                            } else {
+                                "تعذّر حفظ لقطة ${autoIndex + 1}/${autoQueue.size}"
+                            }
+                            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                            advanceAutoQueue()
+                        }
+                    }
+                } else {
+                    if (autoModeRunning) advanceAutoQueue()
+                }
+            }
+        }, 350L)
+    }
+
+    private fun advanceAutoQueue() {
+        if (!autoModeRunning) return
+        autoIndex++
+        if (autoIndex < autoQueue.size) {
+            mainHandler.postDelayed({
+                if (autoModeRunning) runAutoStep()
+            }, 700L)
+        } else {
+            stopAutoMode(completed = true)
+        }
+    }
+
+    private fun stopAutoMode(completed: Boolean) {
+        if (!autoModeRunning && !completed) return
+        autoModeRunning = false
+        autoRunId++
+        autoWatchdog?.let { mainHandler.removeCallbacks(it) }
+        autoWatchdog = null
+        if (::stopAutoBarBtn.isInitialized) {
+            stopAutoBarBtn.visibility = View.GONE
+        }
+        if (::youtubeWebView.isInitialized) {
+            youtubeWebView.evaluateJavascript(
+                "window.__ytAutoRunId = -1; if(window.__ytAutoTimer){clearInterval(window.__ytAutoTimer);window.__ytAutoTimer=null;}",
+                null
+            )
+        }
+        updateQueueBadge()
+        Toast.makeText(
+            this,
+            if (completed) {
+                "اكتمل الوضع التلقائي لجميع الروابط (${autoQueue.size}) 🎉✅"
+            } else {
+                "تم إيقاف الوضع التلقائي"
+            },
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     private fun selectedName(): String? {

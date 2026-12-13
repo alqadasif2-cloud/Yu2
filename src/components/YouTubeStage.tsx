@@ -5,7 +5,9 @@ import {
   Camera,
   Check,
   Link2,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Pause,
   Play,
   Search,
@@ -119,6 +121,10 @@ interface YouTubeStageProps {
   adBlockEnabled: boolean;
   externalVideoUrl?: string | null;
   queueStatusText?: string | null;
+  autoModeRunning?: boolean;
+  autoStatusText?: string | null;
+  autoQualityLabel?: string | null;
+  onStopAutoMode?: () => void;
   shotTriggerSignal?: number;
   activeCursor: ActiveCursor | null;
   playbackLoopText: string | null;
@@ -138,6 +144,10 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   adBlockEnabled,
   externalVideoUrl,
   queueStatusText,
+  autoModeRunning = false,
+  autoStatusText,
+  autoQualityLabel,
+  onStopAutoMode,
   shotTriggerSignal,
   activeCursor,
   playbackLoopText,
@@ -150,6 +160,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
 }) => {
   const feedScrollRef = useRef<HTMLDivElement | null>(null);
   const captureOverlayRef = useRef<HTMLDivElement | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   // Interactive YouTube state
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -157,6 +168,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   const [urlInput, setUrlInput] = useState('');
   const [showUrlBar, setShowUrlBar] = useState(false);
   const [embedEnabled, setEmbedEnabled] = useState(true);
+  const [isLandscapeExpanded, setIsLandscapeExpanded] = useState(false);
   const [isVideoPlaying, setIsVideoPlaying] = useState(true);
   const [progressPct, setProgressPct] = useState(28);
   const [likedIds, setLikedIds] = useState<Record<string, boolean>>({});
@@ -258,6 +270,22 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     }
   }, [externalVideoUrl]);
 
+  // Send YouTube IFrame API commands when Auto Mode requests highest quality
+  useEffect(() => {
+    if (!autoModeRunning || !autoQualityLabel || autoQualityLabel === 'تلقائي') return;
+    try {
+      const win = iframeRef.current?.contentWindow;
+      if (!win) return;
+      win.postMessage(JSON.stringify({ event: 'command', func: 'playVideo', args: [] }), '*');
+      win.postMessage(
+        JSON.stringify({ event: 'command', func: 'setPlaybackQuality', args: ['hd2160'] }),
+        '*'
+      );
+    } catch {
+      // Ignore cross-origin frame postMessage issues
+    }
+  }, [autoModeRunning, autoQualityLabel]);
+
   // Trigger screenshot programmatically during macro playback
   const lastShotSignalRef = useRef<number>(shotTriggerSignal ?? 0);
   useEffect(() => {
@@ -303,12 +331,18 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     const overlay = captureOverlayRef.current;
     const prevPointer = overlay?.style.pointerEvents;
     if (overlay) overlay.style.pointerEvents = 'none';
-    const target = document.elementFromPoint(x2, y2) as HTMLElement | null;
+    const target = (document.elementFromPoint(x2, y2) ??
+      document.elementFromPoint(x1, y1)) as HTMLElement | null;
     if (overlay) overlay.style.pointerEvents = prevPointer || '';
 
     if (target && stage.contains(target)) {
-      const clickable = target.closest('button, [data-macro-target]') as HTMLElement | null;
+      const clickable = target.closest(
+        'button, a, input, [role="button"], [data-macro-target]'
+      ) as HTMLElement | null;
       if (clickable) {
+        if (clickable instanceof HTMLInputElement) {
+          clickable.focus();
+        }
         clickable.click();
       }
     }
@@ -389,6 +423,9 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
 
   const handleCapturePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!recording) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
     const stage = stageRef.current;
     if (!stage) return;
     const rect = stage.getBoundingClientRect();
@@ -536,7 +573,11 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
       ctx.fillRect(28, 556, 484, 46);
       ctx.fillStyle = '#34d399';
       ctx.font = '16px sans-serif';
-      ctx.fillText(actionLog, 494, 585);
+      ctx.fillText(
+        autoQualityLabel ? `${actionLog} • الدقة: ${autoQualityLabel}` : actionLog,
+        494,
+        585
+      );
 
       // Snapshot timestamp
       ctx.fillStyle = '#71717a';
@@ -664,73 +705,78 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
 
         {/* In-App Real YouTube Player (or Simulated Fallback) */}
         <div className="relative h-48 bg-black">
-          {embedEnabled ? (
-            <iframe
-              key={`${activeYtId}-${adBlockEnabled ? 'nocookie' : 'std'}`}
-              src={
-                adBlockEnabled
-                  ? `https://www.youtube-nocookie.com/embed/${activeYtId}?rel=0&playsinline=1&iv_load_policy=3`
-                  : `https://www.youtube.com/embed/${activeYtId}?rel=0&playsinline=1`
-              }
-              title={customYtId ? `YouTube (${customYtId})` : currentVideo.title}
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-              allowFullScreen
-              className="w-full h-full border-0"
-            />
-          ) : (
-            <div
-              className={`relative h-full bg-gradient-to-br ${currentVideo.accent} flex flex-col justify-between p-3`}
-            >
-              <div className="flex items-center justify-between text-[11px] text-white/80">
-                <span className="bg-black/45 px-2 py-0.5 rounded">{currentVideo.duration}</span>
-                <span className="bg-black/45 px-2 py-0.5 rounded">
-                  {isVideoPlaying ? 'قيد التشغيل' : 'متوقف مؤقتًا'}
-                </span>
-              </div>
-
-              <div className="flex items-center justify-center gap-4">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsVideoPlaying((p) => {
-                      const next = !p;
-                      setActionLog(next ? 'تم تشغيل الفيديو' : 'تم إيقاف الفيديو مؤقتًا');
-                      return next;
-                    });
-                  }}
-                  className="w-12 h-12 rounded-full bg-black/55 hover:bg-black/75 flex items-center justify-center transition"
-                  aria-label="تشغيل أو إيقاف"
+          {!isLandscapeExpanded && (
+            <>
+              {embedEnabled ? (
+                <iframe
+                  ref={iframeRef}
+                  key={`${activeYtId}-${adBlockEnabled ? 'nocookie' : 'std'}`}
+                  src={
+                    adBlockEnabled
+                      ? `https://www.youtube-nocookie.com/embed/${activeYtId}?rel=0&playsinline=1&iv_load_policy=3&enablejsapi=1${autoModeRunning ? '&autoplay=1&vq=hd2160' : ''}`
+                      : `https://www.youtube.com/embed/${activeYtId}?rel=0&playsinline=1&enablejsapi=1${autoModeRunning ? '&autoplay=1&vq=hd2160' : ''}`
+                  }
+                  title={customYtId ? `YouTube (${customYtId})` : currentVideo.title}
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                  allowFullScreen
+                  className="w-full h-full border-0"
+                />
+              ) : (
+                <div
+                  className={`relative h-full bg-gradient-to-br ${currentVideo.accent} flex flex-col justify-between p-3`}
                 >
-                  {isVideoPlaying ? <Pause className="w-6 h-6" /> : <Play className="w-6 h-6" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCustomYtId(null);
-                    setCurrentIndex((i) => (i + 1) % VIDEOS.length);
-                    setProgressPct(0);
-                    setIsVideoPlaying(true);
-                    setActionLog('تم الانتقال إلى الفيديو التالي');
-                  }}
-                  className="w-9 h-9 rounded-full bg-black/45 hover:bg-black/70 flex items-center justify-center transition"
-                  aria-label="الفيديو التالي"
-                >
-                  <SkipForward className="w-4 h-4" />
-                </button>
-              </div>
+                  <div className="flex items-center justify-between text-[11px] text-white/80">
+                    <span className="bg-black/45 px-2 py-0.5 rounded">{currentVideo.duration}</span>
+                    <span className="bg-black/45 px-2 py-0.5 rounded">
+                      {isVideoPlaying ? 'قيد التشغيل' : 'متوقف مؤقتًا'}
+                    </span>
+                  </div>
 
-              <div className="space-y-1">
-                <div className="text-xs font-medium line-clamp-1 drop-shadow">
-                  {currentVideo.title}
+                  <div className="flex items-center justify-center gap-4">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsVideoPlaying((p) => {
+                          const next = !p;
+                          setActionLog(next ? 'تم تشغيل الفيديو' : 'تم إيقاف الفيديو مؤقتًا');
+                          return next;
+                        });
+                      }}
+                      className="w-12 h-12 rounded-full bg-black/55 hover:bg-black/75 flex items-center justify-center transition"
+                      aria-label="تشغيل أو إيقاف"
+                    >
+                      {isVideoPlaying ? <Pause className="w-6 h-6" /> : <Play className="w-6 h-6" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomYtId(null);
+                        setCurrentIndex((i) => (i + 1) % VIDEOS.length);
+                        setProgressPct(0);
+                        setIsVideoPlaying(true);
+                        setActionLog('تم الانتقال إلى الفيديو التالي');
+                      }}
+                      className="w-9 h-9 rounded-full bg-black/45 hover:bg-black/70 flex items-center justify-center transition"
+                      aria-label="الفيديو التالي"
+                    >
+                      <SkipForward className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-xs font-medium line-clamp-1 drop-shadow">
+                      {currentVideo.title}
+                    </div>
+                    <div className="h-1 w-full bg-white/25 rounded overflow-hidden">
+                      <div
+                        className="h-full bg-red-500 transition-all duration-300"
+                        style={{ width: `${progressPct}%` }}
+                      />
+                    </div>
+                  </div>
                 </div>
-                <div className="h-1 w-full bg-white/25 rounded overflow-hidden">
-                  <div
-                    className="h-full bg-red-500 transition-all duration-300"
-                    style={{ width: `${progressPct}%` }}
-                  />
-                </div>
-              </div>
-            </div>
+              )}
+            </>
           )}
 
           <button
@@ -739,6 +785,28 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
             className="absolute top-2 start-2 z-10 bg-black/70 hover:bg-black/90 text-[10px] text-neutral-200 px-2 py-0.5 rounded border border-white/15 transition"
           >
             {embedEnabled ? 'وضع المحاكاة' : 'مشغل يوتيوب الحقيقي'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setIsLandscapeExpanded(true);
+              setActionLog('تم توسيع الفيديو بالوضع العريض ⛶');
+              try {
+                const orient = window.screen?.orientation as
+                  | (ScreenOrientation & { lock?: (o: string) => Promise<void> })
+                  | undefined;
+                void orient?.lock?.('landscape')?.catch(() => {});
+              } catch {
+                // Ignore browser orientation lock restriction
+              }
+            }}
+            className="absolute top-2 end-2 z-10 inline-flex items-center gap-1 bg-black/75 hover:bg-black text-[10px] text-white px-2 py-0.5 rounded border border-white/20 transition"
+            title="توسيع الفيديو بالوضع العريض"
+            aria-label="توسيع الفيديو بالوضع العريض"
+          >
+            <Maximize2 className="w-3 h-3" />
+            <span>عريض</span>
           </button>
         </div>
 
@@ -994,6 +1062,22 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
           </button>
         )}
 
+        {/* Auto Mode Progress Banner + Stop Button */}
+        {!overlaysHiddenForShot && autoModeRunning && autoStatusText && (
+          <div className="absolute bottom-3 inset-x-3 z-30 flex items-center justify-between gap-2 bg-teal-950/95 text-teal-100 text-[11px] px-3 py-2 rounded-xl border border-teal-500/40 shadow-lg">
+            <span className="truncate font-medium">{autoStatusText}</span>
+            {onStopAutoMode && (
+              <button
+                type="button"
+                onClick={onStopAutoMode}
+                className="shrink-0 bg-red-600 hover:bg-red-700 text-white text-[10px] font-semibold px-2 py-1 rounded-md transition"
+              >
+                ⏹ إيقاف
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Playback Loop Badge */}
         {!overlaysHiddenForShot && playing && playbackLoopText && (
           <div className="absolute bottom-3 start-3 z-30 bg-black/80 text-sky-300 text-[11px] px-2.5 py-1 rounded-md border border-sky-500/40 pointer-events-none">
@@ -1006,6 +1090,77 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
           <div className="absolute inset-0 bg-white/80 z-50 pointer-events-none" />
         )}
       </div>
+
+      {/* Landscape / Widescreen Expanded Video Overlay */}
+      {isLandscapeExpanded && (
+        <div className="fixed inset-0 z-40 bg-black/95 flex flex-col items-center justify-center p-2 sm:p-6">
+          <div className="w-full max-w-6xl flex items-center justify-between mb-2 px-1">
+            <span className="text-xs text-neutral-300 font-medium truncate">
+              {customYtId ? `YouTube (${customYtId})` : currentVideo.title}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setIsLandscapeExpanded(false);
+                setActionLog('تم تصغير الفيديو');
+                try {
+                  window.screen?.orientation?.unlock?.();
+                } catch {
+                  // Ignore
+                }
+              }}
+              className="inline-flex items-center gap-1.5 bg-neutral-800 hover:bg-neutral-700 text-white text-xs px-3 py-1.5 rounded-lg border border-white/15 transition"
+            >
+              <Minimize2 className="w-3.5 h-3.5" />
+              <span>إغلاق الوضع العريض</span>
+            </button>
+          </div>
+          <div className="w-full max-w-6xl aspect-video bg-black rounded-xl overflow-hidden border border-white/10 shadow-2xl">
+            {embedEnabled ? (
+              <iframe
+                key={`wide-${activeYtId}-${adBlockEnabled ? 'nocookie' : 'std'}`}
+                src={
+                  adBlockEnabled
+                    ? `https://www.youtube-nocookie.com/embed/${activeYtId}?rel=0&playsinline=1&iv_load_policy=3`
+                    : `https://www.youtube.com/embed/${activeYtId}?rel=0&playsinline=1`
+                }
+                title={customYtId ? `YouTube (${customYtId})` : currentVideo.title}
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                allowFullScreen
+                className="w-full h-full border-0"
+              />
+            ) : (
+              <div
+                className={`relative h-full bg-gradient-to-br ${currentVideo.accent} flex flex-col justify-between p-5`}
+              >
+                <div className="flex items-center justify-between text-xs text-white/80">
+                  <span className="bg-black/45 px-2.5 py-1 rounded">{currentVideo.duration}</span>
+                  <span className="bg-black/45 px-2.5 py-1 rounded">وضع عريض (16:9)</span>
+                </div>
+                <div className="flex items-center justify-center gap-6">
+                  <button
+                    type="button"
+                    onClick={() => setIsVideoPlaying((p) => !p)}
+                    className="w-16 h-16 rounded-full bg-black/55 hover:bg-black/75 flex items-center justify-center transition"
+                    aria-label="تشغيل أو إيقاف"
+                  >
+                    {isVideoPlaying ? <Pause className="w-8 h-8" /> : <Play className="w-8 h-8" />}
+                  </button>
+                </div>
+                <div className="space-y-1.5">
+                  <div className="text-sm font-medium drop-shadow">{currentVideo.title}</div>
+                  <div className="h-1.5 w-full bg-white/25 rounded overflow-hidden">
+                    <div
+                      className="h-full bg-red-500 transition-all duration-300"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Viewport-wide Draggable Floating Screenshot Button */}
       {!overlaysHiddenForShot && shotShown && (

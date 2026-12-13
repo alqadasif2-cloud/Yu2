@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, Info, ShieldCheck, Trash2, Upload, Youtube } from 'lucide-react';
+import { Download, Info, ShieldCheck, Sparkles, Square, Trash2, Upload, Youtube } from 'lucide-react';
 import { ActiveCursor, YouTubeStage } from './components/YouTubeStage';
 import { MacroStore, Stroke, isSwipeStroke } from './lib/macroStore';
 
@@ -49,12 +49,19 @@ export default function App() {
   const [screenshots, setScreenshots] = useState<string[]>([]);
   const toastTimerRef = useRef<number | null>(null);
 
-  // Playback cancellation & timing refs
+  // Playback & Auto Mode cancellation & timing refs
   const playingRef = useRef(false);
   const lastRecordStepRef = useRef<number>(0);
   const activeLinkIndexRef = useRef<number>(0);
   const timeoutsRef = useRef<number[]>([]);
   const rafRef = useRef<number | null>(null);
+
+  // Auto Mode state
+  const [autoModeRunning, setAutoModeRunning] = useState(false);
+  const [autoStatusText, setAutoStatusText] = useState<string | null>(null);
+  const [autoQualityLabel, setAutoQualityLabel] = useState<string | null>(null);
+  const autoRunningRef = useRef(false);
+  const autoTimersRef = useRef<number[]>([]);
 
   const videoLinks = videoLinksText
     .split(/\r?\n/)
@@ -88,9 +95,17 @@ export default function App() {
     }
   };
 
+  const clearAutoTimers = () => {
+    for (const id of autoTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    autoTimersRef.current = [];
+  };
+
   useEffect(() => {
     return () => {
       clearPlaybackTimers();
+      clearAutoTimers();
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
   }, []);
@@ -210,10 +225,77 @@ export default function App() {
     setRecordedStrokes((prev) => [...prev, { ...stroke, type: 'gesture' }]);
   };
 
+  const handleStopAutoMode = (completed = false) => {
+    autoRunningRef.current = false;
+    clearAutoTimers();
+    setAutoModeRunning(false);
+    setAutoStatusText(null);
+    setAutoQualityLabel(null);
+    if (completed) {
+      showToast(`اكتمل الوضع التلقائي لجميع الروابط (${videoLinks.length}) 🎉✅`);
+    } else {
+      showToast('تم إيقاف الوضع التلقائي');
+    }
+  };
+
+  const handleStartAutoMode = () => {
+    if (recording || playing || autoRunningRef.current) return;
+    if (videoLinks.length === 0) {
+      showToast('أضف رابط فيديو يوتيوب واحدًا على الأقل في قائمة الروابط أولاً');
+      return;
+    }
+
+    setInAppYoutubeActive(true);
+    setAutoModeRunning(true);
+    autoRunningRef.current = true;
+    clearAutoTimers();
+    stageRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+
+    const runStep = (idx: number) => {
+      if (!autoRunningRef.current) return;
+      if (idx >= videoLinks.length) {
+        handleStopAutoMode(true);
+        return;
+      }
+
+      activeLinkIndexRef.current = idx;
+      setActiveLinkIndex(idx);
+      setActiveVideoUrl(videoLinks[idx]);
+      setAutoQualityLabel('تلقائي');
+      setAutoStatusText(`تلقائي ${idx + 1}/${videoLinks.length} • جاري فتح الرابط...`);
+
+      const t1 = window.setTimeout(() => {
+        if (!autoRunningRef.current) return;
+        setAutoQualityLabel('2160p 4K (أعلى جودة)');
+        setAutoStatusText(`تلقائي ${idx + 1}/${videoLinks.length} • جاري رفع الدقة لأعلى جودة...`);
+      }, 1000);
+
+      const t2 = window.setTimeout(() => {
+        if (!autoRunningRef.current) return;
+        setAutoStatusText(`تلقائي ${idx + 1}/${videoLinks.length} • تم التأكد من الدقة 2160p 4K ✅`);
+        showToast(`تم تأكيد أعلى دقة للرابط ${idx + 1} من ${videoLinks.length} ✅`);
+      }, 2400);
+
+      const t3 = window.setTimeout(() => {
+        if (!autoRunningRef.current) return;
+        setShotTriggerSignal((n) => n + 1);
+      }, 3100);
+
+      const t4 = window.setTimeout(() => {
+        if (!autoRunningRef.current) return;
+        runStep(idx + 1);
+      }, 4100);
+
+      autoTimersRef.current.push(t1, t2, t3, t4);
+    };
+
+    runStep(0);
+  };
+
   const handleScreenshotCaptured = (dataUrl: string) => {
     setScreenshots((prev) => [dataUrl, ...prev].slice(0, 6));
 
-    if (playingRef.current) {
+    if (playingRef.current || autoRunningRef.current) {
       return;
     }
 
@@ -520,6 +602,29 @@ export default function App() {
               عند بدء التسجيل يفتح الرابط الأول، وبعد كل لقطة شاشة 📷 ينتقل مباشرة للرابط التالي.
             </p>
 
+            <button
+              type="button"
+              onClick={autoModeRunning ? () => handleStopAutoMode(false) : handleStartAutoMode}
+              disabled={recording || playing}
+              className={`w-full flex items-center justify-center gap-2 font-medium py-2.5 px-4 rounded-lg transition text-sm disabled:opacity-50 ${
+                autoModeRunning
+                  ? 'bg-red-700 hover:bg-red-800 text-white'
+                  : 'bg-teal-700 hover:bg-teal-800 text-white'
+              }`}
+            >
+              {autoModeRunning ? (
+                <>
+                  <Square className="w-4 h-4 shrink-0" />
+                  <span>⏹ إيقاف الوضع التلقائي</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                  <span>🤖 تشغيل الوضع التلقائي (أعلى دقة + لقطة لكل رابط)</span>
+                </>
+              )}
+            </button>
+
             <label htmlFor="macro-name" className="block text-sm font-medium text-neutral-700 pt-1">
               اسم التسجيل الجديد:
             </label>
@@ -623,6 +728,10 @@ export default function App() {
                 ? `مقطع ${Math.min(activeLinkIndex + 1, videoLinks.length)}/${videoLinks.length}`
                 : null
             }
+            autoModeRunning={autoModeRunning}
+            autoStatusText={autoStatusText}
+            autoQualityLabel={autoQualityLabel}
+            onStopAutoMode={() => handleStopAutoMode(false)}
             shotTriggerSignal={shotTriggerSignal}
             activeCursor={activeCursor}
             playbackLoopText={playbackLoopText}

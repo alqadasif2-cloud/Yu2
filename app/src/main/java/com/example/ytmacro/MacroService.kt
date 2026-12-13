@@ -68,6 +68,7 @@ class MacroService : AccessibilityService() {
     var onShotCaptured: (() -> String?)? = null
     var onOpenUrl: ((String) -> Unit)? = null
     var onFallbackInAppShot: (((Boolean) -> Unit) -> Unit)? = null
+    var onPassThroughInApp: ((Stroke) -> Boolean)? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -158,14 +159,34 @@ class MacroService : AccessibilityService() {
         } catch (e: Exception) { }
     }
 
-    /** يمرّر الحركة المسجلة إلى التطبيق الذي تحتها (تُنفَّذ بعد رفع الإصبع). */
+    /** يمرّر الحركة المسجلة إلى التطبيق الذي تحتها (تُنفَّذ فورًا داخل التطبيق أو عبر النظام خارجه). */
     private fun passThrough(s: Stroke) {
+        if (onPassThroughInApp?.invoke(s) == true) {
+            return
+        }
         setTouchable(false)
-        val ok = dispatchGesture(build(s), object : AccessibilityService.GestureResultCallback() {
-            override fun onCompleted(g: GestureDescription?) { setTouchable(true) }
-            override fun onCancelled(g: GestureDescription?) { setTouchable(true) }
-        }, null)
-        if (!ok) setTouchable(true)
+        handler.postDelayed({
+            if (!recording) {
+                setTouchable(true)
+                return@postDelayed
+            }
+            val restoreSafety = Runnable { setTouchable(true) }
+            handler.postDelayed(restoreSafety, s.dur.coerceIn(50L, 1500L) + 400L)
+            val ok = dispatchGesture(build(s), object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) {
+                    handler.removeCallbacks(restoreSafety)
+                    setTouchable(true)
+                }
+                override fun onCancelled(g: GestureDescription?) {
+                    handler.removeCallbacks(restoreSafety)
+                    setTouchable(true)
+                }
+            }, null)
+            if (!ok) {
+                handler.removeCallbacks(restoreSafety)
+                setTouchable(true)
+            }
+        }, 45L)
     }
 
     fun recordOpenUrl(url: String) {
@@ -262,9 +283,9 @@ class MacroService : AccessibilityService() {
         val y2 = (s.y2 * h).coerceIn(1f, h - 1)
         val p = Path()
         p.moveTo(x1, y1)
-        val swipe = abs(x2 - x1) > 12f || abs(y2 - y1) > 12f
-        if (swipe) p.lineTo(x2, y2) else p.lineTo(x1 + 1f, y1)
-        val d = if (swipe) s.dur.coerceAtLeast(50L) else s.dur.coerceIn(40L, 60000L)
+        val swipe = abs(x2 - x1) > 18f || abs(y2 - y1) > 18f
+        if (swipe) p.lineTo(x2, y2)
+        val d = if (swipe) s.dur.coerceIn(60L, 60000L) else s.dur.coerceIn(50L, 60000L)
         return GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(p, 0, d))
             .build()
@@ -399,6 +420,13 @@ class MacroService : AccessibilityService() {
         shotBtn?.visibility = View.VISIBLE
         stopBtn?.visibility = View.VISIBLE
         capture?.visibility = View.VISIBLE
+    }
+
+    fun setShotOverlayVisible(visible: Boolean) {
+        if (!shotShown) return
+        handler.post {
+            shotBtn?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        }
     }
 
     private fun takeShot(onComplete: (() -> Unit)? = null) {
